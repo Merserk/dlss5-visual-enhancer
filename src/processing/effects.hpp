@@ -29,6 +29,7 @@ class VideoFilterStage {
     [[nodiscard]] std::vector<CudaVideoFrame> processP010(std::span<const QImage> frames, JobControl& control,
                                                         bool planarRgb10 = true);
     [[nodiscard]] std::optional<TimedImage> read();
+    [[nodiscard]] std::optional<CudaVideoFrame> readP010();
     [[nodiscard]] TimeBase timeBase() const;
   private:
     struct Impl;

@@ -1,4 +1,5 @@
 #include "interpolation_video.hpp"
+#include "frame_stream.hpp"
 #include "neural_video_delivery.hpp"
 #include "native_engines.hpp"
 #include "reshade_native.hpp"
@@ -18,6 +19,7 @@
 #include "infrastructure/scratch.hpp"
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <limits>
 
 namespace ve {
@@ -62,15 +64,14 @@ class InterpolationDelivery {
         }
         if (!after.isEmpty()) {
             output_.pixelFormat=after.back()=="dlss_super_resolution" || after.back()=="dlss_ray_reconstruction" || after.back()=="neural_model" || after.back()=="reshade" ? "rgba64le" : "gbrp10le";
-            post_=std::make_unique<FramePipeline>(settings, pixels_, after, !neuralDelivery_);
-            capacity_=videoBatchCapacity({std::max(pixels_.width, output_.width), std::max(pixels_.height, output_.height)});
+            postStages_ = std::move(after);
         }
         if (neuralDelivery_) {
-            const bool rgb10 = !after.isEmpty() || pixels_.hdr;
+            const bool rgb10 = !postStages_.isEmpty() || pixels_.hdr;
             neural_=std::make_unique<NeuralVideoDelivery>(video_,settings_.codec,settings_,output_,ordinal_,rgb10,control_);
         }
-        cudaEncoding_ = cudaEncoding_ && after.isEmpty() && !neuralDelivery_;
-        filteredDelivery_=!after.isEmpty() && QStringList{"scale_method","coloring","cas_sharpening","grain"}.contains(after.back());
+        cudaEncoding_ = cudaEncoding_ && postStages_.isEmpty() && !neuralDelivery_;
+        filteredDelivery_=!postStages_.isEmpty() && QStringList{"scale_method","coloring","cas_sharpening","grain"}.contains(postStages_.back());
         // Keep the decoder device alive for the streaming encoder.
         if (cudaEncoding_) {
             auto& api=av::Api::get();
@@ -79,6 +80,21 @@ class InterpolationDelivery {
             device_=std::shared_ptr<void>(reference,[&api](void* pointer) {
                 auto* owned=static_cast<AVBufferRef*>(pointer); api.av_buffer_unref(&owned);
             });
+        }
+    }
+    [[nodiscard]] bool usesPostStream() const noexcept { return !postStages_.isEmpty(); }
+    void deliverStream(TimedFrameSource source) {
+        ensureEncoder();
+        // Stream downstream video stages through a persistent FrameStreamPipeline
+        // instead of per-batch VideoFilterStage::Impl::run() (which restarts ffmpeg per frame at 4K).
+        FrameStreamPipeline postStream(settings_, pixels_, postStages_, std::move(source), control_, !neuralDelivery_);
+        while (auto out = postStream.read()) {
+            control_.checkpoint();
+            if (neural_) neural_->write(out->image, out->pts, out->duration, out->timeBase);
+            else host_->write(out->image, out->pts, out->duration, out->timeBase, filteredDelivery_);
+            if (progress_) progress_({std::min(.98, double(out->pts + 1) / std::max<qint64>(1, expected_)),
+                QT_TRANSLATE_NOOP("App", "Interpolating video"), out->pts + 1, expected_,
+                elapsed_.elapsed() > 0 ? (out->pts + 1) * 1000. / elapsed_.elapsed() : 0});
         }
     }
     void write(const TimedSurface& selected, qint64 index) {
@@ -99,10 +115,7 @@ class InterpolationDelivery {
             gpu_->write(frame);
         } else {
             auto image=pixels_.hdr ? selected.pixels.toHostRgb10() : selected.pixels.toHost();
-            if (post_) {
-                images_.push_back(std::move(image)); indices_.push_back(index);
-                if (images_.size()>=capacity_) flush();
-            } else if (neural_) neural_->write(image,index,1,base_);
+            if (neural_) neural_->write(image,index,1,base_);
             else host_->write(image,index,1,base_);
         }
         if (progress_) progress_({std::min(.98,double(index+1)/std::max<qint64>(1,expected_)), QT_TRANSLATE_NOOP("App", "Interpolating video"), index+1, expected_,
@@ -110,7 +123,6 @@ class InterpolationDelivery {
     }
     void finish() {
         ensureEncoder();
-        flush();
         if (gpu_) gpu_->finish();
         else if (neural_) neural_->finish();
         else host_->finish();
@@ -129,15 +141,6 @@ class InterpolationDelivery {
         } else host_=std::make_unique<HostVideoEncoder>(video_, settings_.codec, settings_, output_, ordinal_, control_,
             preview_ ? HostEncodePurpose::NativePreview : HostEncodePurpose::Delivery);
     }
-    void flush() {
-        if (images_.empty()) return;
-        auto output=post_->processBatch(images_,control_,indices_.front(),indices_.front()==0);
-        for (size_t i=0; i<output.size(); ++i) {
-            if (neural_) neural_->write(output[i],indices_[i],1,base_);
-            else host_->write(output[i],indices_[i],1,base_,filteredDelivery_);
-        }
-        images_.clear(); indices_.clear();
-    }
     MediaInfo pixels_, output_;
     Settings settings_;
     QString video_;
@@ -152,10 +155,7 @@ class InterpolationDelivery {
     ProgressCallback progress_;
     bool preview_ = false;
     QElapsedTimer elapsed_;
-    size_t capacity_=1;
-    std::vector<QImage> images_;
-    std::vector<qint64> indices_;
-    std::unique_ptr<FramePipeline> post_;
+    QStringList postStages_;
     std::unique_ptr<NativeEngines::RayReconstruction> rr_;
     std::unique_ptr<ReShadeSession> rs_;
     std::optional<int> rrSegment_;
@@ -237,8 +237,14 @@ bool renderInterpolationVideo(const RenderRequest& request, const MediaInfo& inp
             QSize(info.width, info.height), 1, info.hdr, settings.frame_interpolation_optical_flow_quality, rgbCombined, 64), {}, 0});
         auto deliveryEstimate=estimate;if(rrBefore||rsBefore)deliveryEstimate.stages={"frame_generation"};
         InterpolationDelivery delivery(video, settings, info, deliveryEstimate, decoder->device(), cudaEncoding, ordinal, base, count, control, progress, request.preview);
+        std::deque<TimedImage> readyForPost;
         auto writeSelected = [&](const TimedSurface& selected, qint64 index) {
-            delivery.write(selected,index);
+            if (delivery.usesPostStream()) {
+                auto image = info.hdr ? selected.pixels.toHostRgb10() : selected.pixels.toHost();
+                readyForPost.push_back(TimedImage{std::move(image), index, 1, base});
+            } else {
+                delivery.write(selected,index);
+            }
         };
         NearestFrameWriter<TimedSurface, decltype(writeSelected)> writer(request.seconds > 0 ? count : std::numeric_limits<qint64>::max(),
             FrameTime(base.numerator, base.denominator), writeSelected);
@@ -257,10 +263,11 @@ bool renderInterpolationVideo(const RenderRequest& request, const MediaInfo& inp
             auto produced = stage.push(std::move(result), item.time, item.segment);
             for (auto& output : produced) self(self, level+1, std::move(output));
         };
-        while (frame) {
+        auto stepSourceFrame = [&]() -> bool {
+            if (!frame) return false;
             control.checkpoint();
             const FrameTime time(frame->pts*frame->timeBase.numerator, frame->timeBase.denominator);
-            if (request.seconds>0 && time.seconds()>=duration-1e-9) break;
+            if (request.seconds>0 && time.seconds()>=duration-1e-9) { frame.reset(); return false; }
             if (lastTime && (time<=*lastTime || time-*lastTime>nominal.fraction(2,1))) ++segment;
             frame->rotation = uint32_t((rotation%360+360)%360);
             const bool discontinuity=stages.front().previous&&segment!=stages.front().previous->segment;
@@ -280,9 +287,31 @@ bool renderInterpolationVideo(const RenderRequest& request, const MediaInfo& inp
             const auto end = time + (frame->duration > 0 ? FrameTime(frame->duration*frame->timeBase.numerator, frame->timeBase.denominator) : nominal);
             actualDuration = std::max(actualDuration, end.seconds());
             ++decoded; lastTime = time; frame = decoder->read();
+            return true;
+        };
+        if (delivery.usesPostStream()) {
+            bool writerFinished = false;
+            TimedFrameSource postSource = [&]() -> std::optional<TimedImage> {
+                while (readyForPost.empty()) {
+                    if (stepSourceFrame()) continue;
+                    if (!writerFinished) {
+                        writerFinished = true;
+                        if (request.seconds > 0) actualDuration = std::min(actualDuration, request.seconds);
+                        writer.finish(qint64(std::ceil(actualDuration*fps-1e-9)));
+                        continue;
+                    }
+                    return std::nullopt;
+                }
+                auto item = std::move(readyForPost.front());
+                readyForPost.pop_front();
+                return item;
+            };
+            delivery.deliverStream(std::move(postSource));
+        } else {
+            while (stepSourceFrame()) {}
+            if (request.seconds > 0) actualDuration = std::min(actualDuration, request.seconds);
+            writer.finish(qint64(std::ceil(actualDuration*fps-1e-9)));
         }
-        if (request.seconds > 0) actualDuration = std::min(actualDuration, request.seconds);
-        writer.finish(qint64(std::ceil(actualDuration*fps-1e-9)));
         delivery.finish();
         if(rrSource)ve::info("dlssrr","RR -> FG FP16 RGB device counters: "+rrSource->diagnostics());
         if(rsSource)ve::info("reshade","ReShade -> FG FP16 RGB device counters: "+rsSource->diagnostics());

@@ -516,7 +516,10 @@ struct VideoFilterStage::Impl {
     QByteArray received;
     bool sourceFinished=false, planarInput=false, wideInput=false;
     size_t lookahead=0;
+    [[nodiscard]] qsizetype outputFrameBytes() const;
+    [[nodiscard]] std::optional<std::pair<QByteArray, Timing>> readRawStream();
     [[nodiscard]] std::optional<TimedImage> readStream();
+    [[nodiscard]] std::optional<CudaVideoFrame> readP010Stream();
     std::vector<QByteArray> run(std::span<const QImage> frames, JobControl& control, bool planarRgb10);
     Impl(const QStringList& stages, QSize size, const MediaInfo& colors, const Settings& settings, quint64 firstFrame)
         : settings(settings), firstFrame(firstFrame), hdr(colors.hdr), input(size), output(size) {
@@ -637,21 +640,30 @@ VideoFilterStage::VideoFilterStage(QStringList stages, const MediaInfo& colors, 
     arguments[arguments.indexOf("-pixel_format")+1]=state.planarInput ? "gbrp10le" : state.wideInput ? "rgba64le" : "rgba";
     state.process=std::make_unique<PipeProcess>(Paths::instance().ffmpeg(),arguments);
 }
-std::optional<TimedImage> VideoFilterStage::Impl::readStream() {
-    if (outputFormat!="gbrp10le" && outputFormat!="rgba") throw std::logic_error("A timed RGB stream requires RGB10 or RGBA8 output.");
-    const auto bytes=qsizetype(output.width())*output.height()*(outputFormat=="rgba" ? 4 : 6);
-    while (received.size()<bytes) {
+qsizetype VideoFilterStage::Impl::outputFrameBytes() const {
+    if (outputFormat == "p010le")
+        return qsizetype(output.width()) * output.height() * 2 +
+            qsizetype((output.width() + 1) / 2) * 4 * ((output.height() + 1) / 2);
+    if (outputFormat == "rgba")
+        return qsizetype(output.width()) * output.height() * 4;
+    if (outputFormat == "gbrp10le")
+        return qsizetype(output.width()) * output.height() * 6;
+    throw std::logic_error("Unsupported video filter stream output format.");
+}
+std::optional<std::pair<QByteArray, VideoFilterStage::Impl::Timing>> VideoFilterStage::Impl::readRawStream() {
+    const auto bytes = outputFrameBytes();
+    while (received.size() < bytes) {
         control->checkpoint();
-        received+=process->readAvailable(bytes-received.size(),*control);
-        if (received.size()==bytes) break;
-        if (!sourceFinished && pending.size()<lookahead) {
-            auto next=source();
-            if (!next) { sourceFinished=true; process->closeInput(); }
+        received += process->readAvailable(bytes - received.size(), *control);
+        if (received.size() == bytes) break;
+        if (!sourceFinished && pending.size() < lookahead) {
+            auto next = source();
+            if (!next) { sourceFinished = true; process->closeInput(); }
             else {
-                if (next->image.size()!=input) throw std::runtime_error("Video filter input geometry changed.");
-                const auto data=planarInput ? gbrp10Bytes(next->image) : rgbaBytes(next->image,wideInput);
-                pending.push_back({next->pts,next->duration,next->timeBase});
-                process->write(data.constData(),data.size(),*control);
+                if (next->image.size() != input) throw std::runtime_error("Video filter input geometry changed.");
+                const auto data = planarInput ? gbrp10Bytes(next->image) : rgbaBytes(next->image, wideInput);
+                pending.push_back({next->pts, next->duration, next->timeBase});
+                process->write(data.constData(), data.size(), *control);
             }
         } else {
             if (pending.empty()) {
@@ -659,19 +671,56 @@ std::optional<TimedImage> VideoFilterStage::Impl::readStream() {
                 process->finish(*control);
                 return {};
             }
-            auto data=process->readSome(bytes-received.size(),*control);
+            auto data = process->readSome(bytes - received.size(), *control);
             if (data.isEmpty()) throw std::runtime_error("The video filter did not return every submitted frame.");
-            received+=data;
+            received += data;
         }
     }
     if (pending.empty()) throw std::runtime_error("The video filter returned an unexpected frame.");
-    const auto timing=pending.front(); pending.pop_front();
-    auto image=outputFormat=="rgba" ? fromRgbaBytes(received,output.width(),output.height(),false)
-                                     : rgbaFromGbrp10(received,output);
+    const auto timing = pending.front(); pending.pop_front();
+    auto raw = std::move(received);
     received.clear();
-    return TimedImage{std::move(image),timing.pts,timing.duration,timing.base};
+    return std::pair{std::move(raw), timing};
+}
+std::optional<TimedImage> VideoFilterStage::Impl::readStream() {
+    if (outputFormat != "gbrp10le" && outputFormat != "rgba")
+        throw std::logic_error("A timed RGB stream requires RGB10 or RGBA8 output.");
+    auto item = readRawStream();
+    if (!item) return {};
+    auto& [raw, timing] = *item;
+    auto image = outputFormat == "rgba" ? fromRgbaBytes(raw, output.width(), output.height(), false)
+                                        : rgbaFromGbrp10(raw, output);
+    return TimedImage{std::move(image), timing.pts, timing.duration, timing.base};
+}
+std::optional<CudaVideoFrame> VideoFilterStage::Impl::readP010Stream() {
+    if (outputFormat != "p010le")
+        throw std::logic_error("The filter does not produce P010.");
+    auto item = readRawStream();
+    if (!item) return {};
+    auto& [raw, timing] = *item;
+    auto owner = std::make_shared<QByteArray>(std::move(raw));
+    CudaVideoFrame frame;
+    frame.owner = owner;
+    frame.memory = FrameMemory::Host;
+    frame.format = VideoPixelFormat::P010;
+    frame.size = output;
+    frame.strides[0] = uint32_t(frame.size.width()) * 2;
+    frame.strides[1] = uint32_t((frame.size.width() + 1) / 2) * 4;
+    frame.planes[0] = reinterpret_cast<uint64_t>(owner->constData());
+    frame.planes[1] = frame.planes[0] + uint64_t(frame.strides[0]) * frame.size.height();
+    frame.colorMatrix = 2;
+    frame.colorRange = 0;
+    frame.chromaLocation = 1;
+    frame.pts = timing.pts;
+    frame.duration = timing.duration;
+    frame.timeBase = timing.base;
+    return frame;
 }
 std::optional<TimedImage> VideoFilterStage::read() { return impl_->source ? impl_->readStream() : impl_->reader->read(); }
+std::optional<CudaVideoFrame> VideoFilterStage::readP010() {
+    if (!impl_->source) throw std::logic_error("P010 streaming requires a TimedFrameSource.");
+    return impl_->readP010Stream();
+}
 TimeBase VideoFilterStage::timeBase() const { return impl_->reader->timeBase(); }
 std::vector<QImage> VideoFilterStage::process(std::span<const QImage> frames, JobControl& control, bool planarRgb10) {
     if (impl_->outputFormat=="p010le") throw std::logic_error("P010 requires an owned planar frame.");
