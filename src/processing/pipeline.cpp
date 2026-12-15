@@ -293,9 +293,7 @@ struct InterpolationGrid {
     bool hdr=false;
     bool rgb10=false;
     std::unique_ptr<HostRgb10Boundary> rgbBoundary;
-    std::unique_ptr<VideoFilterStage> hdrInput;
     MediaInfo hdrColors;
-    std::deque<CudaVideoFrame> preparedHdr;
     bool highPrecision=false;
     quint32 mediaTransfer=1;
     InterpolationGrid(const MediaInfo& source, const Settings& settings, double target, QSize size, bool inputRgb10,bool wideRgb=false) {
@@ -305,9 +303,10 @@ struct InterpolationGrid {
         if (rgb10 && !hdr) rgbBoundary=std::make_unique<HostRgb10Boundary>();
         if (hdr&&!highPrecision) {
             hdrColors=source;
+            hdrColors.width=size.width(); hdrColors.height=size.height();
+            hdrColors.pixelFormat=rgb10 ? "gbrp10le" : "rgba64le";
             hdrColors.colorSpace="bt2020nc"; hdrColors.range="tv";
             hdrColors.primaries="bt2020"; hdrColors.transfer="smpte2084";
-            hdrInput=std::make_unique<VideoFilterStage>(QStringList{"fi_hdr_input"},size,hdrColors,settings);
         }
         const auto rate=av::Api::get().av_d2q(source.fps>0 ? source.fps : 30.,1000000);
         nominal=FrameTime(rate.den,rate.num);
@@ -329,11 +328,29 @@ struct InterpolationGrid {
                     size,1,source.hdr,settings.frame_interpolation_optical_flow_quality,highPrecision,level==levels-1 ? 64 : 0),{},1});
         }
     }
-    void prepare(std::span<const QImage> pixels, JobControl& control) {
-        if (!hdrInput || stages.empty()) return;
-        if (!preparedHdr.empty()) throw std::logic_error("Interpolation inputs were not consumed.");
-        auto converted=hdrInput->processP010(pixels,control,rgb10);
-        for (auto& frame : converted) preparedHdr.push_back(std::move(frame));
+    [[nodiscard]] bool needsHdrStream() const noexcept { return hdr && !highPrecision && !stages.empty(); }
+    template<class Deliver> void deliverResult(NativeEngines::Interpolation::Result result, FrameTime time, int segment,
+                                               JobControl& control, Deliver&& deliver) {
+        auto& first = stages.front();
+        const auto feed = [&](auto&& self, size_t level, Frame frame) -> void {
+            control.checkpoint();
+            if (level == stages.size()) { deliver(Output{{}, std::move(frame.pixels), frame.time, frame.segment}); return; }
+            auto& stage = stages[level];
+            auto produced = stage.push(stage.session->evaluate(frame.pixels,
+                stage.inputSegment && frame.segment != *stage.inputSegment, false), frame.time, frame.segment);
+            for (auto& item : produced) self(self, level + 1, std::move(item));
+        };
+        // Stream each result through all levels before requesting another one.
+        // High multipliers never accumulate a whole expanded source interval.
+        for (auto& frame : first.push(std::move(result), time, segment)) feed(feed, 1, std::move(frame));
+    }
+    template<class Deliver> void pushHdr(const CudaVideoFrame& frame, FrameTime time, JobControl& control, Deliver&& deliver) {
+        auto& first = stages.front();
+        int segment = first.previous ? first.previous->segment : 0;
+        if (first.previous && (time <= first.previous->time || time - first.previous->time > nominal.fraction(2, 1))) ++segment;
+        const bool reset = first.previous && segment != first.previous->segment;
+        auto result = first.session->evaluate(frame, hdrColors, reset, true);
+        deliverResult(std::move(result), time, segment, control, std::forward<Deliver>(deliver));
     }
     template<class Deliver> void push(const QImage& pixels, FrameTime time, JobControl& control,Deliver&& deliver) {
         const auto input=rgbBoundary ? highPrecision?decodedRgb10Rgba(pixels):rgbBoundary->decodeRgba8(pixels,control) : pixels;
@@ -342,19 +359,8 @@ struct InterpolationGrid {
         int segment=first.previous ? first.previous->segment : 0;
         if (first.previous && (time<=first.previous->time || time-first.previous->time>nominal.fraction(2,1))) ++segment;
         const bool reset=first.previous && segment!=first.previous->segment;
-        if (hdrInput && preparedHdr.empty()) throw std::logic_error("Missing HDR interpolation input.");
-        auto result=hdrInput ? first.session->evaluate(preparedHdr.front(),hdrColors,reset,true)
-            : first.session->evaluate(input,reset,true,mediaTransfer);
-        if (hdrInput) preparedHdr.pop_front();
-        const auto feed=[&](auto&& self,size_t level,Frame frame)->void{
-            control.checkpoint();if(level==stages.size()){deliver(Output{{},std::move(frame.pixels),frame.time,frame.segment});return;}
-            auto& stage=stages[level];auto produced=stage.push(stage.session->evaluate(frame.pixels,
-                stage.inputSegment&&frame.segment!=*stage.inputSegment,false),frame.time,frame.segment);
-            for(auto& item:produced)self(self,level+1,std::move(item));
-        };
-        // Stream each result through all levels before requesting another one.
-        // High multipliers never accumulate a whole expanded source interval.
-        for(auto& frame:first.push(std::move(result),time,segment))feed(feed,1,std::move(frame));
+        auto result=first.session->evaluate(input,reset,true,mediaTransfer);
+        deliverResult(std::move(result), time, segment, control, std::forward<Deliver>(deliver));
     }
 };
 } // namespace
@@ -990,7 +996,6 @@ RenderResult Pipeline::render(const RenderRequest& request, JobControl& control,
         if (fiPosition < 0) preStages.removeLast();
         else after.removeLast();
     }
-    FramePipeline post(settings, postInfo, after, !nativeNeuralDelivery);
     std::unique_ptr<PipeProcess> decoder;
     std::unique_ptr<FramePacketReader> reader;
     if (filteredSource || neuralDecoder) {
@@ -1122,130 +1127,114 @@ RenderResult Pipeline::render(const RenderRequest& request, JobControl& control,
     const bool filteredDelivery=(!qualityEncoding || settings.quality == "Max") && !estimate.stages.isEmpty() &&
         QStringList{"scale_method","coloring","cas_sharpening","grain"}.contains(estimate.stages.back());
     std::unique_ptr<InterpolationGrid> interpolation;
-    if (fiPosition >= 0)
+    std::unique_ptr<VideoFilterStage> hdrStream;
+    if (fiPosition >= 0) {
         interpolation = std::make_unique<InterpolationGrid>(intermediate, settings, targetFps,
             QSize(intermediate.width, intermediate.height), !before.isEmpty()
                 && before.back() != "neural_model"&&before.back()!="dlss_ray_reconstruction"&&before.back()!="reshade",rrInterpolationPrecision);
-    const auto batchSize =
-        videoBatchCapacity({std::max(input.width, estimate.width), std::max(input.height, estimate.height)});
-    struct CachedPacket {
-        QImage pixels;
-        qint64 pts, duration;
-        TimeBase timeBase;
-    };
-    std::deque<CachedPacket> ready;
-    qint64 preFrame = 0;
-    auto nextProcessed = [&]() -> std::optional<TimedImage> {
-        if (!interpolation) return pre.read();
-        if (ready.empty()) {
-            std::vector<TimedImage> packets;
-            std::vector<QImage> images;
-            packets.reserve(batchSize);
-            images.reserve(batchSize);
-            for (size_t index = 0; index < batchSize; ++index) {
-                auto item = pre.read();
-                if (!item)
-                    break;
-                images.push_back(item->image);
-                packets.push_back(std::move(*item));
-            }
-            if (packets.empty())
-                return std::nullopt;
-            auto processed = std::move(images);
-            preFrame += qint64(processed.size());
-            if (interpolation) interpolation->prepare(processed,control);
-            for (size_t index = 0; index < packets.size(); ++index) {
-                auto pixels = std::move(processed[index]);
-                ready.push_back({std::move(pixels),
-                                 packets[index].pts, packets[index].duration, packets[index].timeBase});
-            }
-        }
-        auto result = std::move(ready.front());
-        ready.pop_front();
-        return TimedImage{std::move(result.pixels), result.pts, result.duration, result.timeBase};
-    };
-    auto packet = nextProcessed();
-    if (!packet)
-        throw std::runtime_error("Source contains no decodable video frames.");
-    auto previous = packet->image;
-    qint64 outputIndex = 0, written = 0;
-    std::vector<QImage> pending;
-    std::vector<std::pair<qint64, qint64>> timestamps;
-    pending.reserve(batchSize);
-    timestamps.reserve(batchSize);
-    auto flush = [&] {
-        if (pending.empty())
-            return;
-        std::vector<QImage> images;
-        images.reserve(pending.size());
-        for (const auto& frame : pending) {
-            control.checkpoint();
-            images.push_back(frame);
-        }
-        pending.clear();
-        auto results = post.processBatch(images, control, written, written == 0);
-        for (size_t index = 0; index < results.size(); ++index) {
-            if (neuralDelivery) neuralDelivery->write(results[index], timestamps[index].first, timestamps[index].second, timeBase);
-            else hostEncoder->write(results[index], timestamps[index].first, timestamps[index].second, timeBase,filteredDelivery);
-            ++written;
-            report(total > 0 ? std::min(.98, written / double(total)) : .1, QT_TRANSLATE_NOOP("App", "Processing video"), written,
-                   total);
-        }
-        pending.clear();
-        timestamps.clear();
-    };
-    auto writeFrame = [&](const QImage& pixels, qint64 pts, qint64 frameDuration) {
-        if (fiPosition<0) {
-            if (neuralDelivery) neuralDelivery->write(pixels,pts,frameDuration,timeBase);
-            else hostEncoder->write(pixels,pts,frameDuration,timeBase,filteredDelivery);
-            ++outputIndex; ++written;
-            report(total>0 ? std::min(.98,written/double(total)) : .1,QT_TRANSLATE_NOOP("App", "Processing video"),written,total);
-            return;
-        }
-        pending.push_back(pixels);
-        timestamps.emplace_back(pts, frameDuration);
-        ++outputIndex;
-        if (pending.size() >= batchSize)
-            flush();
-    };
-    auto emitInterpolated=[&](const InterpolationGrid::Output& selected,qint64 index) {
-        if (interpolationEncoder) {
-            auto frame = selected.surface.toVideo(*interpolationPool,
-                interpolationEncoder->pixelFormat() == VideoPixelFormat::P010, encodedInfo.hdr ? 2u : 1u, 0);
-            frame.pts = index; frame.duration = 1; frame.timeBase = timeBase;
-            interpolationEncoder->write(frame);
-            ++outputIndex; ++written;
-            report(total>0 ? std::min(.98,written/double(total)) : .1,QT_TRANSLATE_NOOP("App", "Processing video"),written,total);
-        } else {
-            const auto pixels = selected.surface
-                ? interpolation->hdr&&!interpolation->highPrecision ? selected.surface.toHostRgb10() : selected.surface.toHost()
-                : selected.pixels;
-            writeFrame(pixels,index,1);
-        }
-    };
-    NearestFrameWriter<InterpolationGrid::Output,decltype(emitInterpolated)> writer(
-        request.seconds>0 ? total : std::numeric_limits<qint64>::max(),
-        FrameTime(timeBase.numerator,timeBase.denominator),emitInterpolated);
-    while (true) {
-        control.checkpoint();
-        if (fiPosition < 0) {
-            writeFrame(previous, packet->pts, packet->duration);
-            packet = nextProcessed();
-            if (!packet)
-                break;
-            previous = packet->image;
-            continue;
-        }
-        interpolation->push(packet->image,
-            FrameTime(packet->pts*packet->timeBase.numerator,packet->timeBase.denominator),control,
-            [&](InterpolationGrid::Output frame){writer.push(std::move(frame));});
-        packet=nextProcessed();
-        if (!packet) {
-            writer.finish(qint64(std::ceil((request.seconds>0 ? std::min(actualDuration,request.seconds) : actualDuration)*targetFps-1e-9)));
-            break;
+        if (interpolation->needsHdrStream()) {
+            // Stream fi_hdr_input through one persistent ffmpeg process instead of per-batch run().
+            hdrStream = std::make_unique<VideoFilterStage>(QStringList{"fi_hdr_input"}, interpolation->hdrColors, settings,
+                [&]() -> std::optional<TimedImage> { return pre.read(); }, control);
         }
     }
-    flush();
+    qint64 outputIndex = 0, written = 0;
+    auto deliverOutput = [&](const QImage& pixels, qint64 pts, qint64 frameDuration, TimeBase frameBase) {
+        if (neuralDelivery) neuralDelivery->write(pixels, pts, frameDuration, frameBase);
+        else hostEncoder->write(pixels, pts, frameDuration, frameBase, filteredDelivery);
+        ++outputIndex; ++written;
+        report(total > 0 ? std::min(.98, written / double(total)) : .1, QT_TRANSLATE_NOOP("App", "Processing video"),
+               written, total);
+    };
+    if (fiPosition < 0) {
+        auto packet = pre.read();
+        if (!packet)
+            throw std::runtime_error("Source contains no decodable video frames.");
+        while (packet) {
+            control.checkpoint();
+            deliverOutput(packet->image, packet->pts, packet->duration, timeBase);
+            packet = pre.read();
+        }
+    } else {
+        std::deque<TimedImage> readyForPost;
+        auto emitInterpolated = [&](const InterpolationGrid::Output& selected, qint64 index) {
+            if (interpolationEncoder) {
+                auto frame = selected.surface.toVideo(*interpolationPool,
+                    interpolationEncoder->pixelFormat() == VideoPixelFormat::P010, encodedInfo.hdr ? 2u : 1u, 0);
+                frame.pts = index; frame.duration = 1; frame.timeBase = timeBase;
+                interpolationEncoder->write(frame);
+                ++outputIndex; ++written;
+                report(total > 0 ? std::min(.98, written / double(total)) : .1,
+                       QT_TRANSLATE_NOOP("App", "Processing video"), written, total);
+            } else {
+                auto pixels = selected.surface
+                    ? interpolation->hdr && !interpolation->highPrecision ? selected.surface.toHostRgb10() : selected.surface.toHost()
+                    : selected.pixels;
+                if (!after.isEmpty())
+                    readyForPost.push_back(TimedImage{std::move(pixels), index, 1, timeBase});
+                else
+                    deliverOutput(pixels, index, 1, timeBase);
+            }
+        };
+        NearestFrameWriter<InterpolationGrid::Output, decltype(emitInterpolated)> writer(
+            request.seconds > 0 ? total : std::numeric_limits<qint64>::max(),
+            FrameTime(timeBase.numerator, timeBase.denominator), emitInterpolated);
+        qint64 pushedSourceFrames = 0;
+        auto stepInterpolation = [&]() -> bool {
+            control.checkpoint();
+            if (hdrStream) {
+                auto hdrFrame = hdrStream->readP010();
+                if (!hdrFrame) {
+                    if (pushedSourceFrames == 0)
+                        throw std::runtime_error("Source contains no decodable video frames.");
+                    return false;
+                }
+                ++pushedSourceFrames;
+                interpolation->pushHdr(*hdrFrame,
+                    FrameTime(hdrFrame->pts * hdrFrame->timeBase.numerator, hdrFrame->timeBase.denominator), control,
+                    [&](InterpolationGrid::Output frame) { writer.push(std::move(frame)); });
+                return true;
+            }
+            auto packet = pre.read();
+            if (!packet) {
+                if (pushedSourceFrames == 0)
+                    throw std::runtime_error("Source contains no decodable video frames.");
+                return false;
+            }
+            ++pushedSourceFrames;
+            interpolation->push(packet->image,
+                FrameTime(packet->pts * packet->timeBase.numerator, packet->timeBase.denominator), control,
+                [&](InterpolationGrid::Output frame) { writer.push(std::move(frame)); });
+            return true;
+        };
+        if (!after.isEmpty()) {
+            // Stream post-interpolation stages through a persistent FrameStreamPipeline
+            // instead of per-batch FramePipeline::processBatch().
+            bool writerFinished = false;
+            TimedFrameSource postSource = [&]() -> std::optional<TimedImage> {
+                while (readyForPost.empty()) {
+                    if (stepInterpolation()) continue;
+                    if (!writerFinished) {
+                        writerFinished = true;
+                        writer.finish(qint64(std::ceil((request.seconds > 0 ? std::min(actualDuration, request.seconds) : actualDuration) * targetFps - 1e-9)));
+                        continue;
+                    }
+                    return std::nullopt;
+                }
+                auto item = std::move(readyForPost.front());
+                readyForPost.pop_front();
+                return item;
+            };
+            FrameStreamPipeline postStream(settings, postInfo, after, std::move(postSource), control, !nativeNeuralDelivery);
+            while (auto out = postStream.read()) {
+                control.checkpoint();
+                deliverOutput(out->image, out->pts, out->duration, out->timeBase);
+            }
+        } else {
+            while (stepInterpolation()) {}
+            writer.finish(qint64(std::ceil((request.seconds > 0 ? std::min(actualDuration, request.seconds) : actualDuration) * targetFps - 1e-9)));
+        }
+    }
     report(.99, QT_TRANSLATE_NOOP("App", "Finalizing export"), outputIndex, total);
     if (interpolationEncoder) { interpolationEncoder->finish(); interpolationEncoder.reset(); }
     else if (neuralDelivery) { neuralDelivery->finish(); neuralDelivery.reset(); }
