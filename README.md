@@ -172,7 +172,7 @@ For AI **Upscale**, select `--engine visionnext`, `--engine razornext`, `--engin
 
 ## Distribution
 
-Visual Enhancer is a closed-source Windows desktop application - **free to use**, with optional **Essentials** and **Pro** features available via Patreon.This repository hosts official releases, documentation, and issue tracking.
+Visual Enhancer is a closed-source Windows desktop application - **free to use**, with optional **Essentials** and **Pro** features available via Patreon. This repository hosts official releases, documentation, and issue tracking.
 
 ## License and third-party notices
 
