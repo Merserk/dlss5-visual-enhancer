@@ -2,7 +2,7 @@
 
 [![Downloads](https://img.shields.io/github/downloads/Merserk/dlss5-visual-enhancer/total.svg?style=flat-square&label=Downloads)](https://github.com/Merserk/dlss5-visual-enhancer/releases) ![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?style=flat-square&logo=windows11&logoColor=white) ![DLSS](https://img.shields.io/badge/DLSS%205-Neural%20Rendering-76B900?style=flat-square) ![DLSS Super Resolution](https://img.shields.io/badge/DLSS-Super%20Resolution-76B900?style=flat-square&logo=nvidia&logoColor=white) ![DLSS Ray Reconstruction](https://img.shields.io/badge/DLSS-Ray%20Reconstruction-76B900?style=flat-square&logo=nvidia&logoColor=white) ![DLSS Frame Generation](https://img.shields.io/badge/DLSS-Frame%20Generation-76B900?style=flat-square&logo=nvidia&logoColor=white) ![FSR Frame Generation](https://img.shields.io/badge/AMD-FSR%20Frame%20Generation-ED1C24?style=flat-square&logo=amd&logoColor=white) ![RTX Video](https://img.shields.io/badge/RTX-Video-76B900?style=flat-square&logo=nvidia&logoColor=white) ![NVIDIA Video Effects (VFX)](https://img.shields.io/badge/NVIDIA-Video%20Effects%20%28VFX%29-76B900?style=flat-square&logo=nvidia&logoColor=white) ![ReShade](https://img.shields.io/badge/ReShade-Effects-6C5CE7?style=flat-square) ![NVIDIA NIS](https://img.shields.io/badge/NVIDIA-NIS-76B900?style=flat-square&logo=nvidia&logoColor=white) ![AMD CAS](https://img.shields.io/badge/AMD-CAS-ED1C24?style=flat-square&logo=amd&logoColor=white) ![3D LUT](https://img.shields.io/badge/3D-LUT-6C5CE7?style=flat-square) [![Patreon](https://img.shields.io/badge/Patreon-Merserk-FF424D?style=flat-square&logo=patreon&logoColor=white)](https://www.patreon.com/Merserk)
 
-**Visual Enhancer** is a Windows desktop application for AI-assisted image and video enhancement. Its configurable pipelines combine **Denoising**, **Deblurring**, and **Upscale** in **Standard** or **AI Advanced** mode with **NVIDIA DLSS 5 Neural Rendering** through the **Neuroframe Engine**, scaling, **DLSS Super Resolution**, **DLSS Ray Reconstruction**, **RTX Video Super Resolution**, custom **GLSL Shaders**, **ReShade**, **Relight**, coloring, sharpening, and film grain. The **Superior Studio** workspace offers 16-, 32-, and 64-bit image and video grading, camera RAW decoding, a 142-shader style library, and a 34-effect optical Post FX suite. Dedicated native plugins integrate DLSS Neural Rendering into **DaVinci Resolve** (OpenFX) and **Adobe After Effects**. The **Color Match** workspace offers reference-guided image grading. Video processing also offers **RTX Video HDR**, **Frame Interpolation** with Glide, **DLSS Frame Generation**, **FSR Frame Generation**, **Video Super Resolution**, **Video Frame Generation**, and **Upscale (Lightweight)** as separate stages.
+**Visual Enhancer** is a fast, offline **AI video upscaler and image enhancer** for Windows, running locally on your GPU. Combining **NVIDIA DLSS 5 Neural Rendering**, custom AI models for **denoising, deblurring, upscaling, and frame interpolation**, plus real-time **ReShade**, shader, and grading pipelines, it brings studio-grade video and photo restoration into one desktop workflow. Whether you are restoring old video footage, upscaling 3D renders and game captures, or automating batch and CLI pipelines, Visual Enhancer gives you full real-time control on your PC.
 
 <img width="1920" height="1080" alt="Main Cover_v3" src="https://github.com/user-attachments/assets/1717728d-9865-47c8-9524-114386abded6" />
 
@@ -170,11 +170,9 @@ For AI **Upscale**, select `--engine visionnext`, `--engine razornext`, `--engin
 
 **ComfyUI integration** adds custom nodes for image and video workflows using Visual Enhancer’s installed `VE_CLI.exe` on Windows. Setup and example workflows are available to users with repository access. [ComfyUI-Visual-Enhancer](https://github.com/Merserk/ComfyUI-Visual-Enhancer)
 
-## Source Code Availability
+## Distribution
 
-This repository contains selected source code for reference. Some components and dependencies required to build the application are not included.
-
-Source code may not be updated with every release. Updates will be published periodically.
+Visual Enhancer is a closed-source Windows desktop application - **free to use**, with optional **Essentials** and **Pro** features available via Patreon.This repository hosts official releases, documentation, and issue tracking.
 
 ## License and third-party notices
 
